@@ -25,6 +25,7 @@ from urllib.parse import urlparse, parse_qs
 ROOT = Path(__file__).resolve().parent
 VERSION = '1.6.2'
 TZ = dt.timezone(dt.timedelta(hours=8))
+AUTO_REVIEW_MODEL = 'codex-auto-review'
 
 
 def epoch(value):
@@ -369,8 +370,8 @@ class Store:
         summary = dict(self.db.execute('''SELECT COUNT(*) requests,
             COUNT(DISTINCT thread) sessions, COALESCE(SUM(input),0) input,
             COALESCE(SUM(cached),0) cached, COALESCE(SUM(output),0) output,
-            COALESCE(SUM(reasoning),0) reasoning FROM usage WHERE ts>=? AND ts<?''',
-            (since, until)).fetchone())
+            COALESCE(SUM(reasoning),0) reasoning FROM usage WHERE ts>=? AND ts<? AND model IS NOT ?''',
+            (since, until, AUTO_REVIEW_MODEL)).fetchone())
         summary['total'] = summary['input'] + summary['output']
         summary['fresh'] = max(0, summary['input'] - summary['cached'])
         summary['cache_hit_rate'] = summary['cached'] / summary['input'] if summary['input'] else 0
@@ -381,8 +382,8 @@ class Store:
         buckets = {r['bucket']: dict(r) for r in self.db.execute('''
             SELECT CAST((ts-?)/? AS INTEGER) bucket, COUNT(*) requests,
             SUM(input) input, SUM(cached) cached, SUM(output) output,
-            SUM(reasoning) reasoning FROM usage WHERE ts>=? AND ts<? GROUP BY bucket''',
-            (since, step, since, until))}
+            SUM(reasoning) reasoning FROM usage WHERE ts>=? AND ts<? AND model IS NOT ? GROUP BY bucket''',
+            (since, step, since, until, AUTO_REVIEW_MODEL))}
         timeline = []
         for index in range(max(1, int((until - since) // step) + 1)):
             stamp = since + index * step
@@ -407,7 +408,8 @@ class Store:
             measured.pop('model', None)
             measured['tps'] = measured['tokens'] * 1000 / measured['ms'] if measured['ms'] else None
             model['speed_summary'] = measured
-            model['token_share'] = model['total'] / summary['total'] if summary['total'] else 0
+            model['token_share'] = (model['total'] / summary['total']
+                                    if model['model'] != AUTO_REVIEW_MODEL and summary['total'] else 0)
         priced, unpriced, dollars = 0, 0, 0.0
         model_costs, model_long = {}, {}
         prices = {model['model']: self.api_price(model['model']) for model in models}
@@ -462,16 +464,16 @@ class Store:
                 row = dict(self.db.execute('''SELECT COUNT(*) requests,
                   COUNT(DISTINCT thread) sessions, COALESCE(SUM(input),0) input,
                   COALESCE(SUM(cached),0) cached, COALESCE(SUM(output),0) output,
-                  COALESCE(SUM(reasoning),0) reasoning FROM usage WHERE ts>=?''',
-                  (since,)).fetchone())
+                  COALESCE(SUM(reasoning),0) reasoning FROM usage WHERE ts>=? AND model IS NOT ?''',
+                  (since, AUTO_REVIEW_MODEL)).fetchone())
                 row['total'] = row['input'] + row['output']
                 return row
             daily = []
             for days in range(6, -1, -1):
                 start = today - dt.timedelta(days=days)
                 row = dict(self.db.execute('''SELECT COALESCE(SUM(input),0) input,
-                  COALESCE(SUM(output),0) output FROM usage WHERE ts>=? AND ts<?''',
-                  (start.timestamp(), (start + dt.timedelta(days=1)).timestamp())).fetchone())
+                  COALESCE(SUM(output),0) output FROM usage WHERE ts>=? AND ts<? AND model IS NOT ?''',
+                  (start.timestamp(), (start + dt.timedelta(days=1)).timestamp(), AUTO_REVIEW_MODEL)).fetchone())
                 row['day'] = start.strftime('%m-%d')
                 daily.append(row)
             speeds = [self.speed_record(raw) for raw in self.db.execute(

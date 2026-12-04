@@ -239,6 +239,45 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual(len(periods['7d']['timeline']), 7)
         self.assertEqual(len(periods['30d']['timeline']), 30)
 
+    def test_auto_review_is_excluded_from_usage_totals_but_retained_in_history(self):
+        now = dt.datetime(2026, 10, 29, 12, tzinfo=m.TZ)
+        stamp = '2026-10-29T02:00:02Z'
+        self.store.add_usage('user', 'user-thread', 'turn', m.epoch('2026-10-28T02:00:02Z'),
+                             'gpt-6.1-sol', dict(input_tokens=100, cached_input_tokens=80,
+                                                 output_tokens=10, reasoning_output_tokens=4))
+        self.store.add_usage('review', 'thread-test', 'turn', m.epoch(stamp), 'codex-auto-review',
+                             dict(input_tokens=1000, cached_input_tokens=200,
+                                  output_tokens=146, reasoning_output_tokens=100), 'low')
+        self.store.ingest(payload(
+            otel('codex.websocket_request', '2026-10-29T02:00:00Z', model='codex-auto-review',
+                 success='true'),
+            otel('codex.sse_event', stamp, model='codex-auto-review',
+                 **{'event.kind': 'response.completed', 'input_token_count': 1000,
+                    'output_token_count': 146})))
+
+        result = self.store.snapshot(now=now)
+        for key, requests in [('today', 0), ('7d', 1), ('30d', 1)]:
+            with self.subTest(period=key):
+                period = result['periods'][key]
+                summary = period['summary']
+                self.assertEqual(summary['requests'], requests)
+                self.assertEqual(summary['sessions'], requests)
+                for metric, value in dict(input=100, cached=80, output=10, reasoning=4, total=110).items():
+                    self.assertEqual(summary[metric], value * requests)
+                self.assertEqual(sum(point['total'] for point in period['timeline']), 110 * requests)
+        self.assertEqual(result['all']['total'], 110)
+        self.assertEqual(sum(day['input'] + day['output'] for day in result['daily']), 110)
+
+        models = {model['model']: model for model in result['periods']['7d']['models']}
+        self.assertEqual(models['gpt-6.1-sol']['token_share'], 1)
+        self.assertEqual(models['codex-auto-review']['token_share'], 0)
+        self.assertEqual(models['codex-auto-review']['total'], 1146)
+        history = self.store.request_history(now=now)
+        self.assertEqual(history['total'], 1)
+        detail = history['records'][0]
+        self.assertEqual((detail['model'], detail['output'], detail['effort'], detail['tps']),
+                         ('codex-auto-review', 146, 'low', 73))
+
     def test_period_tps_is_weighted_by_request_time(self):
         now = dt.datetime(2026, 10, 29, 12, tzinfo=m.TZ)
         self.store.ingest(payload(
